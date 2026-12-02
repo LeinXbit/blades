@@ -2,10 +2,12 @@ package jsonl
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -49,25 +51,49 @@ type record struct {
 var validID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 // Store manages one JSONL file per session inside a directory.
-type Store struct{ dir string }
+type Store struct {
+	dir  string
+	sync bool
+}
+
+// Option configures a Store.
+type Option func(*Store)
+
+// WithSync flushes every record to stable storage before Append returns.
+//
+// It is off by default: one fsync per message costs real throughput, and a
+// caller that can replay the lost turn is usually fine with losing the last
+// record when the machine dies. Turn it on when the session log is the only
+// copy of the conversation.
+func WithSync(on bool) Option {
+	return func(s *Store) { s.sync = on }
+}
 
 // NewStore creates the directory if needed and returns a Store rooted at it.
-func NewStore(dir string) (*Store, error) {
+func NewStore(dir string, opts ...Option) (*Store, error) {
 	if dir == "" {
 		return nil, errors.New("jsonl: store directory is required")
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("jsonl: create store dir: %w", err)
 	}
-	return &Store{dir: dir}, nil
+	s := &Store{dir: dir}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s, nil
 }
 
 // Open returns the session for id, replaying its log when the file already
 // exists. A new file is created and initialized on first use.
 //
 // Open does not lock the file: a store directory must have a single writer
-// process. Readers that replay concurrently with a writer may observe a
-// truncated trailing record.
+// process. A reader that replays while a writer is appending can observe a
+// half-written trailing record; that fragment is dropped and the file is
+// truncated back to the last complete record, because a record is only ever
+// written whole and an unparseable tail was never acknowledged to a caller.
 func (s *Store) Open(id string) (*Session, error) {
 	if !validID.MatchString(id) {
 		return nil, fmt.Errorf("jsonl: invalid session id %q", id)
@@ -83,12 +109,27 @@ func (s *Store) Open(id string) (*Session, error) {
 	sess := &Session{
 		id:       id,
 		path:     path,
+		sync:     s.sync,
 		metadata: make(map[string]any),
 		state:    make(map[string]any),
 	}
-	if !isNew && info.Size() > 0 {
-		if err := sess.load(); err != nil {
+	var repair replayRepair
+	size := int64(0)
+	if !isNew {
+		size = info.Size()
+	}
+	if size > 0 {
+		repair, err = sess.load()
+		if err != nil {
 			return nil, err
+		}
+		if repair.dropped {
+			// Cut the torn tail off before appending again; otherwise the next
+			// record would be concatenated onto it and poison every later replay.
+			if err := os.Truncate(path, repair.truncateTo); err != nil {
+				return nil, fmt.Errorf("jsonl: trim torn tail: %w", err)
+			}
+			size = repair.truncateTo
 		}
 	}
 
@@ -98,8 +139,17 @@ func (s *Store) Open(id string) (*Session, error) {
 	}
 	sess.file = file
 
+	// A complete record that happens to be the last one and lacks its newline
+	// must be terminated, or the next append lands on the same line.
+	if repair.newline {
+		if _, err := file.Write([]byte("\n")); err != nil {
+			file.Close()
+			return nil, fmt.Errorf("jsonl: terminate last record: %w", err)
+		}
+	}
+
 	// Persist the ID so a session opened with metadata can be recovered later.
-	if isNew || info.Size() == 0 {
+	if size == 0 {
 		if err := sess.write(record{Type: recordMeta, ID: id, Metadata: sess.metadata}); err != nil {
 			file.Close()
 			return nil, err
@@ -129,38 +179,105 @@ type Session struct {
 	mu       sync.RWMutex
 	id       string
 	path     string
+	sync     bool
 	file     *os.File
 	metadata map[string]any
 	state    map[string]any
 	messages []*model.Message
 }
 
-func (s *Session) load() error {
+// replayRepair describes what load had to fix up on disk.
+type replayRepair struct {
+	// dropped reports that the file ended with an unparseable fragment, which
+	// was left out of the restored history.
+	dropped bool
+	// truncateTo is the offset just past the last complete record; the file is
+	// cut back to it when dropped is true.
+	truncateTo int64
+	// newline reports that the final record parsed but had no terminating
+	// newline, so one has to be written before appending again.
+	newline bool
+}
+
+// errRecordTooLong mirrors the bufio.Scanner limit: one record must fit in
+// maxRecordSize.
+var errRecordTooLong = errors.New("jsonl: record exceeds max size")
+
+// readRecordLine returns the next line, newline included when there is one, and
+// keeps the size bound the scanner used to enforce. io.EOF is returned together
+// with a final unterminated fragment.
+func readRecordLine(r *bufio.Reader) ([]byte, error) {
+	var buf []byte
+	for {
+		chunk, err := r.ReadSlice('\n')
+		if len(buf)+len(chunk) > maxRecordSize {
+			return nil, errRecordTooLong
+		}
+		buf = append(buf, chunk...)
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return buf, err
+	}
+}
+
+// load replays the log. A record is always written whole and newline-terminated,
+// so the only way to find an unparseable fragment is a crash (or a concurrent
+// reader) in the middle of a write: that fragment is reported for truncation
+// instead of failing the open. Anything unparseable in the middle of the file is
+// real corruption and stays an error.
+func (s *Session) load() (replayRepair, error) {
+	var repair replayRepair
+
 	file, err := os.Open(s.path)
 	if err != nil {
-		return fmt.Errorf("jsonl: open for replay: %w", err)
+		return repair, fmt.Errorf("jsonl: open for replay: %w", err)
 	}
 	defer file.Close()
 
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxRecordSize)
+	r := bufio.NewReaderSize(file, 64*1024)
 
+	var offset int64
 	line := 0
-	for scanner.Scan() {
-		line++
-		raw := scanner.Bytes()
-		if len(raw) == 0 {
-			continue
+	for {
+		raw, readErr := readRecordLine(r)
+		if len(raw) > 0 {
+			line++
+			terminated := raw[len(raw)-1] == '\n'
+			body := bytes.TrimSpace(raw)
+
+			if len(body) == 0 {
+				if terminated {
+					offset += int64(len(raw))
+				}
+			} else {
+				var rec record
+				if uerr := json.Unmarshal(body, &rec); uerr != nil {
+					if !terminated && errors.Is(readErr, io.EOF) {
+						repair.dropped = true
+						repair.truncateTo = offset
+						return repair, nil
+					}
+					return repair, fmt.Errorf("jsonl: replay line %d: %w", line, uerr)
+				}
+				if aerr := s.apply(rec); aerr != nil {
+					return repair, fmt.Errorf("jsonl: replay line %d: %w", line, aerr)
+				}
+				if terminated {
+					offset += int64(len(raw))
+				}
+			}
+			if !terminated {
+				repair.newline = true
+			}
 		}
-		var rec record
-		if err := json.Unmarshal(raw, &rec); err != nil {
-			return fmt.Errorf("jsonl: replay line %d: %w", line, err)
-		}
-		if err := s.apply(rec); err != nil {
-			return fmt.Errorf("jsonl: replay line %d: %w", line, err)
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return repair, nil
+			}
+			return repair, fmt.Errorf("jsonl: replay: %w", readErr)
 		}
 	}
-	return scanner.Err()
 }
 
 func (s *Session) apply(rec record) error {
@@ -200,6 +317,7 @@ func (s *Session) apply(rec record) error {
 	return nil
 }
 
+// write appends one record. WithSync makes it durable before returning.
 func (s *Session) write(rec record) error {
 	data, err := json.Marshal(rec)
 	if err != nil {
@@ -208,6 +326,11 @@ func (s *Session) write(rec record) error {
 	data = append(data, '\n')
 	if _, err := s.file.Write(data); err != nil {
 		return fmt.Errorf("jsonl: append record: %w", err)
+	}
+	if s.sync {
+		if err := s.file.Sync(); err != nil {
+			return fmt.Errorf("jsonl: sync record: %w", err)
+		}
 	}
 	return nil
 }

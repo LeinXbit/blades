@@ -46,14 +46,32 @@ sess, err := store.Open("chat-42") // history and State() are restored
   error rather than a silent drop.
 - **Session IDs are file names.** IDs must match
   `[A-Za-z0-9][A-Za-z0-9._-]*`; anything else is rejected.
+- **A torn tail is repaired, a gap in the middle is not.** A record is written
+  whole and newline-terminated, so the only way to find an unparseable fragment
+  is a crash (or a concurrent reader) during a write. `Open` drops that fragment,
+  truncates the file back to the last complete record, and continues — the
+  fragment was never acknowledged to a caller. An unparseable line *between*
+  records is real damage and stays an error, because skipping it would silently
+  drop an acknowledged message.
+
+## Durability
+
+`WithSync` trades throughput for durability: it `fsync`s after every record, so
+`Append` does not return until the bytes are on disk.
+
+```go
+store, err := jsonl.NewStore("./sessions", jsonl.WithSync(true))
+```
+
+It is off by default. Without it a crash can lose the last few records; the log
+still opens and replays correctly, which is what the tail repair above is for.
 
 ## Limitations
 
 - **Single writer.** The store does not lock files. One process must own a
   store directory; concurrent writers will diverge.
-- **No `fsync`.** Writes rely on OS buffering. A crash can lose the last
-  records, though the log stays readable up to the last complete line.
-- **16 MB per record.** One message line is capped by the replay scanner buffer.
+- **No `fsync` unless enabled.** See `WithSync`.
+- **16 MB per record.** One message line is capped by the replay reader.
 - **`SetState` values must be JSON-serializable.** Values that cannot be encoded
   stay in memory only and are skipped on disk.
 - **No listing or deletion.** `Store` intentionally exposes only `Open`; add a

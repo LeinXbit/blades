@@ -3,6 +3,8 @@ package jsonl
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -247,5 +249,172 @@ func TestOpenRejectsInvalidID(t *testing.T) {
 		if _, err := store.Open(id); err == nil {
 			t.Fatalf("Open(%q) = nil error, want rejection", id)
 		}
+	}
+}
+
+// appendRaw simulates the state a crash leaves behind: bytes on disk that are
+// not a complete record.
+func appendRaw(t *testing.T, path, fragment string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(fragment); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A write interrupted halfway leaves a fragment with no newline. Opening the
+// session must not fail: the fragment was never acknowledged to a caller, so it
+// is dropped, and the file has to be repaired so later appends stay parseable.
+func TestReplayDropsTornTail(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "s-torn.jsonl")
+
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := store.Open("s-torn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Append(ctx, &model.Message{Role: model.RoleUser, Parts: []content.Part{content.Text{Text: "keep me"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Append(ctx, &model.Message{Role: model.RoleAssistant, Parts: []content.Part{content.Text{Text: "and me"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	appendRaw(t, path, `{"t":"msg","role":"user","parts":[{"kind":"te`)
+
+	reopened, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess2, err := reopened.Open("s-torn")
+	if err != nil {
+		t.Fatalf("Open with torn tail = %v, want success", err)
+	}
+	msgs, err := sess2.Messages(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("restored messages = %d, want 2 (torn tail must be dropped)", len(msgs))
+	}
+
+	// The file must be usable again: append, restart, and replay must see three.
+	if err := sess2.Append(ctx, &model.Message{Role: model.RoleUser, Parts: []content.Part{content.Text{Text: "after repair"}}}); err != nil {
+		t.Fatalf("append after repair = %v, want success", err)
+	}
+	if err := sess2.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	third, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess3, err := third.Open("s-torn")
+	if err != nil {
+		t.Fatalf("reopen after repair = %v, want success", err)
+	}
+	defer sess3.Close()
+
+	msgs, err = sess3.Messages(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 3 {
+		t.Fatalf("messages after repair = %d, want 3", len(msgs))
+	}
+	if got := content.TextFromParts(msgs[2].Parts); got != "after repair" {
+		t.Fatalf("last message = %q, want %q", got, "after repair")
+	}
+}
+
+// Only a torn tail is tolerated. Garbage in the middle means the file itself is
+// damaged, and silently skipping it would drop an acknowledged message.
+func TestReplayRejectsCorruptMiddleLine(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "s-corrupt.jsonl")
+
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := store.Open("s-corrupt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Append(context.Background(), &model.Message{Role: model.RoleUser, Parts: []content.Part{content.Text{Text: "first"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	appendRaw(t, path, "not json at all\n")
+	appendRaw(t, path, `{"t":"msg","role":"assistant","parts":[{"kind":"text","data":{"Text":"third"}}]}`+"\n")
+
+	reopened, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reopened.Open("s-corrupt"); err == nil {
+		t.Fatal("Open with corrupt middle line = nil error, want failure")
+	}
+}
+
+// WithSync must not change what callers observe, only when bytes reach disk.
+func TestSyncOptionRoundTrips(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	store, err := NewStore(dir, WithSync(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := store.Open("s-sync")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Append(ctx, &model.Message{Role: model.RoleUser, Parts: []content.Part{content.Text{Text: "durable"}}}); err != nil {
+		t.Fatalf("append with sync = %v, want success", err)
+	}
+	sess.SetState("offset", 1)
+	if err := sess.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess2, err := reopened.Open("s-sync")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess2.Close()
+
+	msgs, err := sess2.Messages(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 1 {
+		t.Fatalf("messages = %d, want 1", len(msgs))
+	}
+	if got := sess2.State()["offset"]; got != float64(1) {
+		t.Fatalf("state offset = %#v, want 1", got)
 	}
 }
